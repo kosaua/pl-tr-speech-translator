@@ -123,3 +123,39 @@ class timed:
             status = "BŁĄD po" if exc_type else "-"
             log.info("%s %s %.2f s", self.label, status, self.seconds)
         return False  # wyjątki lecą dalej
+
+
+WARMUP_CSV_COLUMNS = [
+    "data",
+    "profil",
+    "iteracja",
+    "etap",          # "ASR" lub "NMT"
+    "kierunek",      # np. "PL" dla ASR oraz "PL->TR" dla NMT
+    "model",
+    "kwantyzacja",
+    "czas_s",
+]
+
+
+def save_warmup_benchmark(profile_name, rows):
+    """Dopisuje wyniki benchmarku rozgrzewki (osobno ASR i NMT) do pliku CSV dla GPU lub CPU."""
+    os.makedirs(LOGS_DIR, exist_ok=True)
+
+    # Zabezpieczenie przed przekazaniem boola (True/False) lub wielkich liter
+    if isinstance(profile_name, bool):
+        suffix = "gpu" if profile_name else "cpu"
+    else:
+        suffix = str(profile_name).strip().lower()
+
+    csv_path = os.path.join(LOGS_DIR, f"warmup_benchmark_{suffix}.csv")
+    is_new = not os.path.exists(csv_path)
+
+    try:
+        with open(csv_path, "a", newline="", encoding="utf-8-sig") as f:
+            writer = csv.writer(f)
+            if is_new:
+                writer.writerow(WARMUP_CSV_COLUMNS)
+            writer.writerows(rows)
+        log.info("Zapisano wyniki benchmarku rozgrzewki (%d wierszy) do: %s", len(rows), csv_path)
+    except Exception:
+        log.exception("Nie udało się zapisać benchmarku rozgrzewki do %s", csv_path)

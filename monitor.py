@@ -1,11 +1,14 @@
-"""Okienko z bieżącym zużyciem zasobów przez aplikację (odświeżane co sekundę)."""
+"""Okienko z bieżącym zużyciem zasobów przez aplikację (odświeżane co sekundę)
+oraz podsumowanie statystyk (min, max, średnia, std) po zakończeniu pracy."""
 
+import math
 import os
 import subprocess
 import threading
 import time
 
 import psutil
+from logs import log
 
 REFRESH_MS = 1000
 NO_CONSOLE = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # żeby na Windowsie nie mrugało okno cmd
@@ -49,7 +52,7 @@ def read_gpu(pid):
 
 
 def read_process_gpu_memory(pid):
-    """(dedykowana, współdzielona) pamięć GPU tego procesu w bajtach - tylko Windows.
+    """(dedykowana, współdzielona) pamięć GPU tego procesu w bajtach - Windows.
     Dedykowana = prawdziwy VRAM, współdzielona = pamięć RAM używana przez kartę
     (tam trafia nadmiar, gdy VRAM się skończy). None, gdy nie da się odczytać."""
     if os.name != "nt":
@@ -73,6 +76,17 @@ def read_process_gpu_memory(pid):
     return (dedicated, shared) if found else None
 
 
+def _calc_stats(values):
+    """Zwraca (min, max, mean, std) dla niepustej listy liczb."""
+    n = len(values)
+    v_min = min(values)
+    v_max = max(values)
+    mean = sum(values) / n
+    variance = sum((x - mean) ** 2 for x in values) / n
+    std = math.sqrt(variance)
+    return v_min, v_max, mean, std
+
+
 class ResourceMonitor:
     def __init__(self, has_gpu):
         self.has_gpu = has_gpu
@@ -81,6 +95,15 @@ class ResourceMonitor:
         self.cores = psutil.cpu_count() or 1
         self.total_ram = psutil.virtual_memory().total
         self.gpu_memory = None  # (dedykowana, współdzielona) w bajtach, aktualizowane w tle
+
+        # Historia próbek zbierana co 1s do podsumowania na koniec programu
+        self.history = {
+            "cpu": [],    # %
+            "ram": [],    # GB
+            "gpu": [],    # %
+            "vram": [],   # GB
+            "spill": [],  # GB
+        }
 
         try:
             self._build_window()
@@ -126,11 +149,14 @@ class ResourceMonitor:
 
     def _tick(self):
         cpu = self.process.cpu_percent(None) / self.cores  # 100% = wszystkie rdzenie
+        self.history["cpu"].append(cpu)
         self._show("cpu", cpu, f"{cpu:.0f}%  ({self.cores} rdzeni)")
 
         rss = self.process.memory_info().rss
+        ram_gb = rss / 1024**3
+        self.history["ram"].append(ram_gb)
         self._show("ram", rss / self.total_ram * 100,
-                   f"{rss / 1024**3:.1f} GB z {self.total_ram / 1024**3:.0f} GB")
+                   f"{ram_gb:.1f} GB z {self.total_ram / 1024**3:.0f} GB")
 
         self._tick_gpu()
         self.root.after(REFRESH_MS, self._tick)
@@ -145,6 +171,7 @@ class ResourceMonitor:
 
         util, used, total, app_mb = gpu
         total_gb = total / 1024
+        self.history["gpu"].append(util)
         self._show("gpu", util, f"{util:.0f}%")
 
         memory = self.gpu_memory
@@ -152,16 +179,43 @@ class ResourceMonitor:
             app_mb = memory[0] / 1024**2  # dokładniejsze niż nvidia-smi na Windowsie
 
         if app_mb is not None:
-            self._show("vram", app_mb / total * 100, f"{app_mb / 1024:.1f} GB z {total_gb:.0f} GB")
+            vram_gb = app_mb / 1024
+            self.history["vram"].append(vram_gb)
+            self._show("vram", app_mb / total * 100, f"{vram_gb:.1f} GB z {total_gb:.0f} GB")
         else:  # brak danych per proces - pokazujemy całą kartę
             self._show("vram", used / total * 100, f"{used / 1024:.1f} GB z {total_gb:.0f} GB (cała karta)")
 
         if memory:
             spill_gb = memory[1] / 1024**3
+            self.history["spill"].append(spill_gb)
             warning = "  ⚠ przelew do RAM-u" if spill_gb > SPILL_WARNING_GB else ""
             self._show("spill", memory[1] / (total * 1024**2) * 100, f"{spill_gb:.1f} GB{warning}")
         else:
-            self._show("spill", 0, "tylko Windows" if os.name != "nt" else "zbieram dane...")
+            self._show("spill", 0, "zbieram dane...")
+
+    def log_summary(self):
+        """Zapisuje do logu min, max, średnią oraz odchylenie standardowe (std) zużytych zasobów."""
+        metrics = [
+            ("cpu",   "CPU",          "%"),
+            ("ram",   "RAM",          "GB"),
+            ("gpu",   "GPU",          "%"),
+            ("vram",  "VRAM",         "GB"),
+            ("spill", "VRAM -> RAM",  "GB"),
+        ]
+        log.info("=== Podsumowanie zużycia zasobów aplikacji ===")
+        has_any = False
+        for key, label, unit in metrics:
+            vals = self.history.get(key, [])
+            if not vals:
+                continue
+            has_any = True
+            v_min, v_max, mean, std = _calc_stats(vals)
+            log.info(
+                "%-12s | min: %6.2f %s | max: %6.2f %s | średnia: %6.2f %s | std: %6.2f %s (próbek: %d)",
+                label, v_min, unit, v_max, unit, mean, unit, std, unit, len(vals)
+            )
+        if not has_any:
+            log.info("Brak zebranych próbek zasobów.")
 
     def run(self):
         """Blokuje do zamknięcia okna. Zwraca False, jeśli okna nie dało się utworzyć."""
@@ -171,4 +225,5 @@ class ResourceMonitor:
             threading.Thread(target=self._sample_gpu_memory, daemon=True).start()
         self._tick()
         self.root.mainloop()
+        self.log_summary()
         return True
